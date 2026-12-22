@@ -1,0 +1,36 @@
+name: ci
+
+# Builds, lints and tests the SDK. Publishes nothing.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: The shared spec and scenarios are the synced ones
+        run: python3 fixtures/validate.py
+      - name: The generated code matches the spec
+        run: python3 tools/generate.py --check
+      - run: dotnet format --verify-no-changes
+      - name: Test on .NET 8 and 10
+        run: dotnet test
+      - run: dotnet pack src/Locksmith.Sdk -c Release -o packages

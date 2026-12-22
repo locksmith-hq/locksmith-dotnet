@@ -1,12 +1,12 @@
 using System;
-using System.Collections.Generic;
 using System.Text;
 using System.Text.Json;
 
 namespace Locksmith.Sdk;
 
 /// <summary>
-/// A Locksmith API answered with an error, or with a response the SDK could not read.
+/// A Locksmith API answered with an error or with a response the SDK could not read, or could not
+/// be reached (<see cref="Status"/> is then 0 and <see cref="IsTimeout"/> says whether time ran out).
 /// From the control plane it carries the problem's <see cref="Title"/> and <see cref="Detail"/>
 /// (RFC 9457); from the gateway the error slug in <see cref="Error"/> and the
 /// <see cref="RequestId"/>. The SDK never retries; the message never contains a credential.
@@ -19,6 +19,11 @@ public sealed class LocksmithException : Exception
         : base(message)
     {
         Status = status;
+    }
+
+    internal LocksmithException(string message, Exception inner)
+        : base(message, inner)
+    {
     }
 
     private LocksmithException(string message, int status, string? title, string? detail, string? error, string? requestId, string? reason)
@@ -34,6 +39,9 @@ public sealed class LocksmithException : Exception
 
     /// <summary>The HTTP status of the response (0 when there was no usable response).</summary>
     public int Status { get; }
+
+    /// <summary>Whether the call took longer than the client's <c>Timeout</c>.</summary>
+    public bool IsTimeout => InnerException is TimeoutException;
 
     /// <summary>The problem's title (control plane).</summary>
     public string? Title { get; }
@@ -52,10 +60,10 @@ public sealed class LocksmithException : Exception
 
     /// <summary>
     /// Builds the exception from an error response body. Only known fields are read, each is
-    /// shortened, and any of <paramref name="scrub"/> that appears in them is replaced, so neither
+    /// shortened, and <paramref name="held"/>, the credential the call carried, is replaced, so neither
     /// the raw body nor a credential reaches the message.
     /// </summary>
-    internal static LocksmithException FromResponse(string api, int status, byte[] body, IReadOnlyList<string>? scrub = null)
+    internal static LocksmithException FromResponse(string api, int status, byte[] body, string? held = null)
     {
         string? title = null, detail = null, error = null, requestId = null, reason = null;
         try
@@ -64,11 +72,11 @@ public sealed class LocksmithException : Exception
             if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
                 var root = doc.RootElement;
-                title = Field(root, "title", scrub);
-                detail = Field(root, "detail", scrub) ?? Field(root, "error_description", scrub);
-                error = Field(root, "error", scrub);
-                requestId = Field(root, "request_id", scrub);
-                reason = Field(root, "reason", scrub);
+                title = Field(root, "title", held);
+                detail = Field(root, "detail", held) ?? Field(root, "error_description", held);
+                error = Field(root, "error", held);
+                requestId = Field(root, "request_id", held);
+                reason = Field(root, "reason", held);
             }
         }
         catch (JsonException)
@@ -106,7 +114,7 @@ public sealed class LocksmithException : Exception
         return new LocksmithException(message.ToString(), status, title, detail, error, requestId, reason);
     }
 
-    private static string? Field(JsonElement root, string name, IReadOnlyList<string>? scrub)
+    private static string? Field(JsonElement root, string name, string? held)
     {
         if (!root.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String)
         {
@@ -119,15 +127,9 @@ public sealed class LocksmithException : Exception
             return null;
         }
 
-        if (scrub is not null)
+        if (!string.IsNullOrEmpty(held))
         {
-            foreach (var secret in scrub)
-            {
-                if (!string.IsNullOrEmpty(secret))
-                {
-                    text = text.Replace(secret, SecretString.Redacted, StringComparison.Ordinal);
-                }
-            }
+            text = text.Replace(held, SecretString.Redacted, StringComparison.Ordinal);
         }
 
         return text.Length > MaxFieldLength ? text.Substring(0, MaxFieldLength) + "..." : text;

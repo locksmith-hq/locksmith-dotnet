@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Locksmith.Sdk.Agent;
@@ -15,21 +16,6 @@ namespace Locksmith.Sdk.Tests;
 /// </summary>
 internal static class ScenarioRunner
 {
-    public static readonly IReadOnlyList<string> Known = new[]
-    {
-        "agent-relay",
-        "agent-token-refresh",
-        "aws-credentials",
-        "enrollment-refused",
-        "gateway-unauthenticated",
-        "management-org-header",
-        "management-paging",
-        "management-problem",
-        "relay-binary",
-        "relay-refused",
-        "workload-token",
-    };
-
     private const string SecretId = "0190d8a4-0000-7000-8000-000000000001";
 
     public static async Task<List<string>> RunAsync(string scenario, Uri baseUrl)
@@ -46,11 +32,20 @@ internal static class ScenarioRunner
             case "aws-credentials":
                 await AwsCredentialsScenario(baseUrl, texts);
                 break;
+            case "bad-request-reason":
+                await BadRequestReason(baseUrl, texts);
+                break;
             case "enrollment-refused":
                 await EnrollmentRefused(baseUrl, texts);
                 break;
             case "gateway-unauthenticated":
                 await GatewayUnauthenticated(baseUrl, texts);
+                break;
+            case "kms-encrypt":
+                await KmsEncrypt(baseUrl, texts);
+                break;
+            case "kms-sign":
+                await KmsSign(baseUrl, texts);
                 break;
             case "management-org-header":
                 await ManagementOrgHeader(baseUrl, texts);
@@ -61,11 +56,20 @@ internal static class ScenarioRunner
             case "management-problem":
                 await ManagementProblem(baseUrl, texts);
                 break;
+            case "mcp-upstreams":
+                await McpUpstreams(baseUrl, texts);
+                break;
+            case "redirect-refused":
+                await RedirectRefused(baseUrl, texts);
+                break;
             case "relay-binary":
                 await RelayBinary(baseUrl, texts);
                 break;
             case "relay-refused":
                 await RelayRefused(baseUrl, texts);
+                break;
+            case "token-rejected":
+                await TokenRejected(baseUrl, texts);
                 break;
             case "workload-token":
                 await WorkloadToken(baseUrl, texts);
@@ -81,7 +85,7 @@ internal static class ScenarioRunner
     {
         ControlPlaneUrl = baseUrl,
         GatewayUrl = baseUrl,
-        HttpClient = TestHttp.Client,
+        HttpMessageHandler = TestHttp.Handler(),
     };
 
     private static LocksmithAgentClient EnrolledAgent(Uri baseUrl, List<string> texts)
@@ -95,7 +99,7 @@ internal static class ScenarioRunner
 
     private static LocksmithManagementClient Management(Uri baseUrl, List<string> texts, string? orgId = null)
     {
-        var options = new LocksmithManagementClientOptions { BaseUrl = baseUrl, OrgId = orgId, HttpClient = TestHttp.Client };
+        var options = new LocksmithManagementClientOptions { BaseUrl = baseUrl, OrgId = orgId, HttpMessageHandler = TestHttp.Handler() };
         var client = new LocksmithManagementClient(Fixtures.Canary["person_token"], options);
         AddForms(texts, options);
         AddForms(texts, client);
@@ -152,10 +156,10 @@ internal static class ScenarioRunner
     private static async Task AgentTokenRefresh(Uri baseUrl, List<string> texts)
     {
         using var client = EnrolledAgent(baseUrl, texts);
-        // The first token comes back already expired ...
-        await client.RefreshTokenAsync();
+        // The first token arrives with too little life left: it serves this call ...
+        AddForms(texts, await client.ListGrantsAsync());
         AddForms(texts, client);
-        // ... so listing grants exchanges again first, and uses the new token.
+        // ... and the next one exchanges again first.
         var grants = await client.ListGrantsAsync();
         AddForms(texts, grants);
         Assert.Empty(grants.Grants);
@@ -207,7 +211,7 @@ internal static class ScenarioRunner
     private static async Task ManagementOrgHeader(Uri baseUrl, List<string> texts)
     {
         // This one signs in with a token callback, the other management scenarios with a string.
-        var options = new LocksmithManagementClientOptions { BaseUrl = baseUrl, OrgId = "org_team", HttpClient = TestHttp.Client };
+        var options = new LocksmithManagementClientOptions { BaseUrl = baseUrl, OrgId = "org_team", HttpMessageHandler = TestHttp.Handler() };
         var personToken = Fixtures.Canary["person_token"];
         using var client = new LocksmithManagementClient(_ => new ValueTask<string>(personToken), options);
         AddForms(texts, options);
@@ -286,5 +290,85 @@ internal static class ScenarioRunner
         var grant = Assert.Single(grants.Grants);
         Assert.Equal(SecretId, grant.SecretId);
         AddForms(texts, client);
+    }
+
+    private static async Task BadRequestReason(Uri baseUrl, List<string> texts)
+    {
+        using var client = EnrolledAgent(baseUrl, texts);
+        var error = await Assert.ThrowsAsync<LocksmithException>(() =>
+            client.GetAwsCredentialsAsync(new AwsCredentialsRequest { RoleArn = "not-an-arn" }));
+        AddError(texts, error);
+        Assert.Equal(400, error.Status);
+        Assert.Equal("bad_request", error.Error);
+        Assert.Equal("role_arn", error.Reason);
+        Assert.Equal("req-400", error.RequestId);
+    }
+
+    private static async Task KmsEncrypt(Uri baseUrl, List<string> texts)
+    {
+        const string key = "kms_orders";
+        using var client = EnrolledAgent(baseUrl, texts);
+        var plaintext = Encoding.UTF8.GetBytes(Fixtures.Canary["kms_plaintext"]);
+        var context = Encoding.UTF8.GetBytes("order=42");
+
+        var encrypted = await client.Kms.EncryptAsync(key, plaintext, context);
+        AddForms(texts, encrypted);
+        Assert.Equal(1, encrypted.KeyVersion);
+        Assert.Null(encrypted.SourceKeyVersion);
+
+        var decrypted = await client.Kms.DecryptAsync(key, encrypted.Ciphertext, context);
+        AddForms(texts, decrypted);
+        Assert.Equal(plaintext, decrypted.Plaintext);
+
+        var again = await client.Kms.ReEncryptAsync(key, encrypted.Ciphertext, context, Encoding.UTF8.GetBytes("order=43"));
+        AddForms(texts, again);
+        Assert.Equal(2, again.KeyVersion);
+        Assert.Equal(1, again.SourceKeyVersion);
+
+        var dataKey = await client.Kms.GenerateDataKeyAsync(key);
+        AddForms(texts, dataKey);
+        Assert.Equal(Fixtures.Canary["kms_data_key"], Encoding.UTF8.GetString(dataKey.Plaintext));
+        Assert.NotEmpty(dataKey.Ciphertext);
+    }
+
+    private static async Task KmsSign(Uri baseUrl, List<string> texts)
+    {
+        const string key = "kms_orders";
+        using var client = EnrolledAgent(baseUrl, texts);
+        var message = Encoding.UTF8.GetBytes("release-1.2.3");
+
+        var signature = await client.Kms.SignAsync(key, message);
+        AddForms(texts, signature);
+        Assert.True(await client.Kms.VerifyAsync(key, message, signature.Signature));
+
+        var mac = await client.Kms.GenerateMacAsync(key, message);
+        AddForms(texts, mac);
+        Assert.False(await client.Kms.VerifyMacAsync(key, message, mac.Mac));
+    }
+
+    private static async Task McpUpstreams(Uri baseUrl, List<string> texts)
+    {
+        using var client = EnrolledAgent(baseUrl, texts);
+        Assert.Equal(new[] { "github", "linear" }, await client.ListMcpUpstreamsAsync());
+        Assert.Equal(new Uri(baseUrl, "/mcp"), client.McpUrl);
+    }
+
+    private static async Task RedirectRefused(Uri baseUrl, List<string> texts)
+    {
+        using var client = EnrolledAgent(baseUrl, texts);
+        var error = await Assert.ThrowsAsync<LocksmithException>(() => client.ListGrantsAsync());
+        AddError(texts, error);
+        Assert.Equal(307, error.Status);
+    }
+
+    private static async Task TokenRejected(Uri baseUrl, List<string> texts)
+    {
+        using var client = EnrolledAgent(baseUrl, texts);
+        var error = await Assert.ThrowsAsync<LocksmithException>(() => client.ListGrantsAsync());
+        AddError(texts, error);
+        Assert.Equal(401, error.Status);
+        var grants = await client.ListGrantsAsync();
+        AddForms(texts, grants);
+        Assert.Empty(grants.Grants);
     }
 }

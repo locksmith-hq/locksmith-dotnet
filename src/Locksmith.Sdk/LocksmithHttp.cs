@@ -77,9 +77,124 @@ internal static class LocksmithHttp
         return new FormUrlEncodedContent(fields);
     }
 
-    internal static async Task<byte[]> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    /// <summary>How long a call may take unless the options say otherwise.</summary>
+    internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// An HTTP client that never follows a redirect, because a 307 would send the request, and the
+    /// credential in it, to another address. Timeouts are the caller's: see <see cref="SendAsync"/>.
+    /// It disposes the handler only when that is not the caller's.
+    /// </summary>
+    internal static HttpClient CreateClient(HttpMessageHandler? handler) =>
+        new(WithoutRedirects(handler), disposeHandler: handler is null) { Timeout = Timeout.InfiniteTimeSpan };
+
+    /// <summary>The given handler with redirects turned off, or a new one.</summary>
+    internal static HttpMessageHandler WithoutRedirects(HttpMessageHandler? handler)
     {
-        return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        if (handler is null)
+        {
+            return new SocketsHttpHandler { AllowAutoRedirect = false };
+        }
+
+        var inner = handler;
+        while (inner is DelegatingHandler { InnerHandler: not null } outer)
+        {
+            inner = outer.InnerHandler;
+        }
+
+        try
+        {
+            switch (inner)
+            {
+                case SocketsHttpHandler { AllowAutoRedirect: true } sockets:
+                    sockets.AllowAutoRedirect = false;
+                    break;
+                case HttpClientHandler { AllowAutoRedirect: true } client:
+                    client.AllowAutoRedirect = false;
+                    break;
+            }
+        }
+        catch (InvalidOperationException e)
+        {
+            throw new ArgumentException("The HTTP handler is already in use and follows redirects. Set AllowAutoRedirect to false on it.", nameof(handler), e);
+        }
+
+        return handler;
+    }
+
+    /// <summary>
+    /// Sends a request and reads its whole body. An error status, a network failure and a timeout
+    /// raise <see cref="LocksmithException"/>; the caller's own cancellation stays an
+    /// <see cref="OperationCanceledException"/>. Anything in <paramref name="held"/> is kept out of the error.
+    /// </summary>
+    internal static async Task<byte[]> SendAsync(
+        HttpClient http, HttpRequestMessage request, string api, TimeSpan timeout, string? held, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        try
+        {
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseContentRead, deadline.Token).ConfigureAwait(false);
+            var body = await response.Content.ReadAsByteArrayAsync(deadline.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw LocksmithException.FromResponse(api, (int)response.StatusCode, body, held);
+            }
+
+            return body;
+        }
+        catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new LocksmithException($"Locksmith {api} did not answer in time", new TimeoutException($"No answer within {timeout.TotalSeconds} seconds.", e));
+        }
+        catch (Exception e) when (e is HttpRequestException or System.IO.IOException)
+        {
+            throw new LocksmithException($"Locksmith {api} could not be reached", e);
+        }
+    }
+
+    /// <summary>Checks an absolute http or https base URL.</summary>
+    internal static Uri BaseUrl(Uri? url, string name)
+    {
+        if (url is null || !url.IsAbsoluteUri || (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new ArgumentException($"{name} must be an absolute http or https URL.", name);
+        }
+
+        return url;
+    }
+
+    /// <summary>Checks a timeout option and fills in the default.</summary>
+    internal static TimeSpan TimeoutOrDefault(TimeSpan? timeout)
+    {
+        var value = timeout ?? DefaultTimeout;
+        if (value <= TimeSpan.Zero && value != Timeout.InfiniteTimeSpan)
+        {
+            throw new ArgumentException("Timeout must be positive, or Timeout.InfiniteTimeSpan.", nameof(timeout));
+        }
+
+        return value;
+    }
+
+    /// <summary>A token provider that always gives this token.</summary>
+    internal static Func<CancellationToken, ValueTask<string>> FixedToken(string token, string name)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            throw new ArgumentException("The token is empty.", name);
+        }
+
+        var secret = new SecretString(token);
+        return _ => new ValueTask<string>(secret.Reveal());
+    }
+
+    /// <summary>Asks a token provider for a token and refuses an empty one.</summary>
+    internal static async Task<string> ReadTokenAsync(Func<CancellationToken, ValueTask<string>> provider, string what, CancellationToken cancellationToken)
+    {
+        var token = await provider(cancellationToken).ConfigureAwait(false);
+        return string.IsNullOrEmpty(token)
+            ? throw new InvalidOperationException($"The {what} provider returned no token.")
+            : token;
     }
 
     /// <summary>

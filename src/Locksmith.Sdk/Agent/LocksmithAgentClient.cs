@@ -15,18 +15,26 @@ namespace Locksmith.Sdk.Agent;
 /// <summary>Where a <see cref="LocksmithAgentClient"/> exchanges its token and sends its calls.</summary>
 public sealed class LocksmithAgentClientOptions
 {
-    /// <summary>The control plane's base URL, where tokens are exchanged.</summary>
-    public required Uri ControlPlaneUrl { get; init; }
-
-    /// <summary>The gateway's base URL, where grants are listed and calls relayed.</summary>
-    public required Uri GatewayUrl { get; init; }
+    /// <summary>
+    /// The control plane's base URL, where tokens are exchanged. Unset: <c>LOCKSMITH_CONTROL_PLANE_URL</c>.
+    /// Not needed with an agent token.
+    /// </summary>
+    public Uri? ControlPlaneUrl { get; init; }
 
     /// <summary>
-    /// The HTTP client to send with. Unset: the client makes and owns one. A supplied client must
-    /// not carry an <c>Authorization</c> default header.
+    /// The gateway's base URL, where grants are listed and calls relayed. Unset: <c>LOCKSMITH_GATEWAY_URL</c>.
+    /// </summary>
+    public Uri? GatewayUrl { get; init; }
+
+    /// <summary>
+    /// The handler to send with, for a proxy, extra root certificates or tests. The client turns
+    /// redirects off on it and does not dispose it. Unset: the client makes and owns one.
     /// </summary>
     [JsonIgnore]
-    public HttpClient? HttpClient { get; init; }
+    public HttpMessageHandler? HttpMessageHandler { get; init; }
+
+    /// <summary>How long a call may take. Unset: 30 seconds.</summary>
+    public TimeSpan? Timeout { get; init; }
 
     /// <summary>The clock used to decide when the token needs refreshing. Unset: the system clock.</summary>
     [JsonIgnore]
@@ -42,87 +50,123 @@ public sealed class LocksmithAgentClientOptions
 /// and asks the gateway to relay HTTP calls with the secret injected.
 /// </summary>
 /// <remarks>
-/// The token is exchanged before a call when there is none, when it has expired or when it
-/// expires within 60 seconds. Concurrent callers share one exchange. Errors raise
-/// <see cref="LocksmithException"/>; nothing is retried. Instances are thread-safe.
+/// The token is exchanged before a call when there is none or it has less than 60 seconds left.
+/// Concurrent callers share one exchange, and one that is cancelled does not cancel it for the
+/// others. A 401 from the gateway fails that call and drops the token, so the next call exchanges
+/// again. Failures raise <see cref="LocksmithException"/>; nothing is retried and no redirect is
+/// followed. Instances are thread-safe.
 /// </remarks>
 public sealed class LocksmithAgentClient : IDisposable
 {
-    /// <summary>A token this close to its expiry is exchanged again before use.</summary>
+    /// <summary>A token with less than this left is exchanged again before use.</summary>
     public static readonly TimeSpan RefreshMargin = TimeSpan.FromSeconds(60);
 
     private const string ControlPlane = "control plane";
     private const string Gateway = "gateway";
 
-    private readonly Uri _controlPlane;
+    private readonly Uri? _controlPlane;
     private readonly Uri _gateway;
     private readonly HttpClient _http;
-    private readonly bool _ownsHttp;
+    private readonly HttpMessageHandler? _handler;
+    private readonly TimeSpan _timeout;
     private readonly TimeProvider _time;
-    private readonly SemaphoreSlim _exchangeLock = new(1, 1);
+    private readonly CancellationTokenSource _disposed = new();
 
     private readonly SecretString? _enrollmentSecret;
     private readonly string? _policy;
     private readonly Func<CancellationToken, ValueTask<string>>? _oidcToken;
+    private readonly Func<CancellationToken, ValueTask<string>>? _agentToken;
 
+    private readonly object _lock = new();
     private TokenState? _token;
+    private Task<TokenState>? _exchange;
 
     private LocksmithAgentClient(
-        LocksmithAgentClientOptions options,
-        SecretString? enrollmentSecret,
-        string? policy,
-        Func<CancellationToken, ValueTask<string>>? oidcToken)
+        LocksmithAgentClientOptions? options,
+        SecretString? enrollmentSecret = null,
+        string? policy = null,
+        Func<CancellationToken, ValueTask<string>>? oidcToken = null,
+        Func<CancellationToken, ValueTask<string>>? agentToken = null)
     {
-        ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(options.ControlPlaneUrl);
-        ArgumentNullException.ThrowIfNull(options.GatewayUrl);
-        _controlPlane = options.ControlPlaneUrl;
-        _gateway = options.GatewayUrl;
-        _ownsHttp = options.HttpClient is null;
-        _http = options.HttpClient ?? new HttpClient();
+        options ??= new LocksmithAgentClientOptions();
+        _gateway = LocksmithHttp.BaseUrl(options.GatewayUrl ?? FromVariable("LOCKSMITH_GATEWAY_URL"), nameof(options.GatewayUrl));
+        _controlPlane = options.ControlPlaneUrl ?? FromVariable("LOCKSMITH_CONTROL_PLANE_URL");
+        if (agentToken is null)
+        {
+            LocksmithHttp.BaseUrl(_controlPlane, nameof(options.ControlPlaneUrl));
+        }
+
+        _timeout = LocksmithHttp.TimeoutOrDefault(options.Timeout);
+        _handler = options.HttpMessageHandler;
+        _http = LocksmithHttp.CreateClient(_handler);
         _time = options.TimeProvider ?? TimeProvider.System;
         _enrollmentSecret = enrollmentSecret;
         _policy = policy;
         _oidcToken = oidcToken;
+        _agentToken = agentToken;
+        Kms = new AgentKms((path, body, ct) => GatewayAsync(HttpMethod.Post, path, body, ct));
     }
 
-    /// <summary>The control plane's base URL.</summary>
-    public Uri ControlPlaneUrl => _controlPlane;
+    /// <summary>The control plane's base URL, if one was set.</summary>
+    public Uri? ControlPlaneUrl => _controlPlane;
 
     /// <summary>The gateway's base URL.</summary>
     public Uri GatewayUrl => _gateway;
 
+    /// <summary>The gateway's own MCP endpoint, for an MCP client that sends with <see cref="CreateGatewayHttpClient"/>.</summary>
+    public Uri McpUrl => LocksmithHttp.BuildUri(_gateway, "/mcp", null);
+
+    /// <summary>KMS operations with the keys this agent has a grant on.</summary>
+    public AgentKms Kms { get; }
+
+    /// <summary>
+    /// An agent set up by the environment: <c>LOCKSMITH_ENROLLMENT_SECRET</c>, and the two URLs
+    /// unless <paramref name="options"/> has them.
+    /// </summary>
+    public static LocksmithAgentClient FromEnvironment(LocksmithAgentClientOptions? options = null)
+    {
+        var secret = Environment.GetEnvironmentVariable("LOCKSMITH_ENROLLMENT_SECRET");
+        return string.IsNullOrEmpty(secret)
+            ? throw new InvalidOperationException("LOCKSMITH_ENROLLMENT_SECRET is not set.")
+            : FromEnrollmentSecret(secret, options);
+    }
+
+    /// <summary>An agent with a token it already has. The client cannot renew it.</summary>
+    public static LocksmithAgentClient FromToken(string agentToken, LocksmithAgentClientOptions? options = null) =>
+        new(options, agentToken: LocksmithHttp.FixedToken(agentToken, nameof(agentToken)));
+
+    /// <summary>An agent whose token something else keeps fresh; the provider is asked before every call.</summary>
+    public static LocksmithAgentClient FromToken(Func<CancellationToken, ValueTask<string>> agentTokenProvider, LocksmithAgentClientOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(agentTokenProvider);
+        return new LocksmithAgentClient(options, agentToken: agentTokenProvider);
+    }
+
     /// <summary>An agent that signs in with its enrollment secret (<c>POST /v1/agent-tokens</c>).</summary>
-    public static LocksmithAgentClient FromEnrollmentSecret(string enrollmentSecret, LocksmithAgentClientOptions options)
+    public static LocksmithAgentClient FromEnrollmentSecret(string enrollmentSecret, LocksmithAgentClientOptions? options = null)
     {
         if (string.IsNullOrEmpty(enrollmentSecret))
         {
             throw new ArgumentException("An enrollment secret is required.", nameof(enrollmentSecret));
         }
 
-        return new LocksmithAgentClient(options, new SecretString(enrollmentSecret), null, null);
+        return new LocksmithAgentClient(options, enrollmentSecret: new SecretString(enrollmentSecret));
     }
 
     /// <summary>
     /// A CI job or Kubernetes workload that signs in with its OIDC token and a workload policy
     /// handle (<c>POST /v1/workload-tokens</c>).
     /// </summary>
-    public static LocksmithAgentClient FromWorkloadIdentity(string policy, string oidcToken, LocksmithAgentClientOptions options)
+    public static LocksmithAgentClient FromWorkloadIdentity(string policy, string oidcToken, LocksmithAgentClientOptions? options = null)
     {
-        if (string.IsNullOrEmpty(oidcToken))
-        {
-            throw new ArgumentException("An OIDC token is required.", nameof(oidcToken));
-        }
-
-        var secret = new SecretString(oidcToken);
-        return FromWorkloadIdentity(policy, _ => new ValueTask<string>(secret.Reveal()), options);
+        return FromWorkloadIdentity(policy, LocksmithHttp.FixedToken(oidcToken, nameof(oidcToken)), options);
     }
 
     /// <summary>
     /// Like <see cref="FromWorkloadIdentity(string, string, LocksmithAgentClientOptions)"/>, reading
     /// a fresh OIDC token for every exchange (projected Kubernetes tokens rotate).
     /// </summary>
-    public static LocksmithAgentClient FromWorkloadIdentity(string policy, Func<CancellationToken, ValueTask<string>> oidcTokenProvider, LocksmithAgentClientOptions options)
+    public static LocksmithAgentClient FromWorkloadIdentity(string policy, Func<CancellationToken, ValueTask<string>> oidcTokenProvider, LocksmithAgentClientOptions? options = null)
     {
         if (string.IsNullOrEmpty(policy))
         {
@@ -130,22 +174,26 @@ public sealed class LocksmithAgentClient : IDisposable
         }
 
         ArgumentNullException.ThrowIfNull(oidcTokenProvider);
-        return new LocksmithAgentClient(options, null, policy, oidcTokenProvider);
+        return new LocksmithAgentClient(options, policy: policy, oidcToken: oidcTokenProvider);
     }
 
-    /// <summary>Exchanges for a new agent token now, whether or not the current one is fresh.</summary>
-    public async Task RefreshTokenAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Gets a token now if there is no fresh one, to check the credential up front. Calling it is
+    /// optional: every call does the same.
+    /// </summary>
+    public async Task AuthenticateAsync(CancellationToken cancellationToken = default) =>
+        await GetTokenAsync(cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// An HTTP client that adds a fresh agent token to every request, for an MCP or HTTP client
+    /// that talks to the gateway directly. It refuses any origin other than the gateway's, follows
+    /// no redirect and has no overall timeout, because MCP answers may stream. Dispose it before
+    /// this client.
+    /// </summary>
+    public HttpClient CreateGatewayHttpClient()
     {
-        await _exchangeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var fresh = await ExchangeAsync(cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref _token, fresh);
-        }
-        finally
-        {
-            _exchangeLock.Release();
-        }
+        var inner = new HttpMessageInvoker(LocksmithHttp.WithoutRedirects(_handler), disposeHandler: _handler is null);
+        return new HttpClient(new GatewayHandler(this, inner)) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
     }
 
     /// <summary>The calling agent's unexpired grants (<c>GET /v1/grants</c>).</summary>
@@ -261,18 +309,23 @@ public sealed class LocksmithAgentClient : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        _exchangeLock.Dispose();
-        if (_ownsHttp)
-        {
-            _http.Dispose();
-        }
+        _disposed.Cancel();
+        _http.Dispose();
     }
 
     /// <inheritdoc/>
     public override string ToString()
     {
-        var credential = _enrollmentSecret is not null ? "enrollment secret" : $"workload identity ({_policy})";
+        var credential = _enrollmentSecret is not null ? "enrollment secret"
+            : _policy is not null ? $"workload identity ({_policy})"
+            : "agent token";
         return $"LocksmithAgentClient {{ ControlPlaneUrl = {_controlPlane}, GatewayUrl = {_gateway}, Credential = {credential} }}";
+    }
+
+    private static Uri? FromVariable(string name)
+    {
+        var value = Environment.GetEnvironmentVariable(name);
+        return Uri.TryCreate(value, UriKind.Absolute, out var url) ? url : null;
     }
 
     private static bool TryDecodeUtf8(byte[] bytes, out string text)
@@ -289,134 +342,172 @@ public sealed class LocksmithAgentClient : IDisposable
         }
     }
 
-    private bool IsFresh(TokenState token) => token.ExpiresAt - _time.GetUtcNow() > RefreshMargin;
-
-    private async ValueTask<TokenState> GetTokenAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// The current token, or the result of one exchange. The exchange is shared and has its own
+    /// time limit, so a caller that is cancelled only stops waiting for it.
+    /// </summary>
+    private async Task<TokenState> GetTokenAsync(CancellationToken cancellationToken)
     {
-        var current = Volatile.Read(ref _token);
-        if (current is not null && IsFresh(current))
+        if (_agentToken is not null)
         {
-            return current;
+            var given = await LocksmithHttp.ReadTokenAsync(_agentToken, "agent token", cancellationToken).ConfigureAwait(false);
+            return new TokenState(new SecretString(given), DateTimeOffset.MaxValue);
         }
 
-        await _exchangeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        Task<TokenState> exchange;
+        lock (_lock)
         {
-            // Another caller may have exchanged while this one waited.
-            current = Volatile.Read(ref _token);
-            if (current is not null && IsFresh(current))
+            ObjectDisposedException.ThrowIf(_disposed.IsCancellationRequested, this);
+            if (_token is not null && _time.GetUtcNow() < _token.RefreshAt)
             {
-                return current;
+                return _token;
             }
 
-            // A token that is already stale on arrival (clock skew) is still used once rather than
-            // exchanged again in a loop; the gateway is the judge.
-            var fresh = await ExchangeAsync(cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref _token, fresh);
-            return fresh;
+            exchange = _exchange ??= Task.Run(RunExchangeAsync, CancellationToken.None);
+        }
+
+        return await exchange.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<TokenState> RunExchangeAsync()
+    {
+        TokenState? fresh = null;
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_disposed.Token);
+            deadline.CancelAfter(_timeout);
+            return fresh = await ExchangeAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException e) when (!_disposed.IsCancellationRequested)
+        {
+            throw new LocksmithException("Locksmith token exchange did not finish in time", new TimeoutException("The token exchange timed out.", e));
         }
         finally
         {
-            _exchangeLock.Release();
+            lock (_lock)
+            {
+                _token = fresh ?? _token;
+                _exchange = null;
+            }
         }
     }
 
     private async Task<TokenState> ExchangeAsync(CancellationToken cancellationToken)
     {
-        string path;
+        // The token's life counts from before the exchange, on this machine's clock: expires_at is
+        // the server's, which may disagree.
+        var start = _time.GetUtcNow();
+        string path, held;
         HttpContent content;
-        var scrub = new List<string>(2);
         if (_enrollmentSecret is not null)
         {
             path = "/v1/agent-tokens";
-            scrub.Add(_enrollmentSecret.Reveal());
-            content = LocksmithHttp.JsonContent(new AgentTokenRequestModel { EnrollmentSecret = _enrollmentSecret.Reveal() });
+            held = _enrollmentSecret.Reveal();
+            content = LocksmithHttp.JsonContent(new AgentTokenRequestModel { EnrollmentSecret = held });
         }
         else
         {
-            var oidc = await _oidcToken!(cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrEmpty(oidc))
-            {
-                throw new InvalidOperationException("The OIDC token provider returned no token.");
-            }
-
             path = "/v1/workload-tokens";
-            scrub.Add(oidc);
-            content = LocksmithHttp.JsonContent(new WorkloadTokenRequestModel { Policy = _policy!, Token = oidc });
+            held = await LocksmithHttp.ReadTokenAsync(_oidcToken!, "OIDC token", cancellationToken).ConfigureAwait(false);
+            content = LocksmithHttp.JsonContent(new WorkloadTokenRequestModel { Policy = _policy!, Token = held });
         }
 
         // No Authorization header: the body is the credential.
-        using var request = new HttpRequestMessage(HttpMethod.Post, LocksmithHttp.BuildUri(_controlPlane, path, null));
+        using var request = new HttpRequestMessage(HttpMethod.Post, LocksmithHttp.BuildUri(_controlPlane!, path, null));
         request.Content = content;
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
-        var status = (int)response.StatusCode;
-        var body = await LocksmithHttp.ReadBodyAsync(response, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        var body = await LocksmithHttp.SendAsync(_http, request, ControlPlane, _timeout, held, cancellationToken).ConfigureAwait(false);
+        var token = LocksmithHttp.ParseJson<AgentTokenModel>(body, ControlPlane, 200);
+        if (string.IsNullOrEmpty(token.AccessToken) || token.ExpiresIn <= 0)
         {
-            throw LocksmithException.FromResponse(ControlPlane, status, body, scrub);
+            throw new LocksmithException("Locksmith control plane returned no usable token", 200);
         }
 
-        var token = LocksmithHttp.ParseJson<AgentTokenModel>(body, ControlPlane, status);
-        if (string.IsNullOrEmpty(token.AccessToken))
-        {
-            throw new LocksmithException("Locksmith control plane returned a token response without an access token", status);
-        }
+        // One that is already due for a refresh is still used by the calls that waited for it.
+        return new TokenState(new SecretString(token.AccessToken), start + TimeSpan.FromSeconds(token.ExpiresIn) - RefreshMargin);
+    }
 
-        var expiresAt = token.ExpiresAt != default
-            ? token.ExpiresAt
-            : _time.GetUtcNow() + TimeSpan.FromSeconds(token.ExpiresIn);
-        return new TokenState(new SecretString(token.AccessToken), expiresAt);
+    /// <summary>Drops a token the gateway answered 401 to, unless a newer one took its place.</summary>
+    private void Refused(TokenState token)
+    {
+        lock (_lock)
+        {
+            if (ReferenceEquals(_token, token))
+            {
+                _token = null;
+            }
+        }
     }
 
     private async Task<byte[]> GatewayAsync(HttpMethod method, string path, HttpContent? content, CancellationToken cancellationToken)
     {
-        TokenState token;
+        using var request = new HttpRequestMessage(method, LocksmithHttp.BuildUri(_gateway, path, null)) { Content = content };
+        var token = await GetTokenAsync(cancellationToken).ConfigureAwait(false);
+        var bearer = token.AccessToken.Reveal();
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
         try
         {
-            token = await GetTokenAsync(cancellationToken).ConfigureAwait(false);
+            return await LocksmithHttp.SendAsync(_http, request, Gateway, _timeout, bearer, cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (LocksmithException e) when (e.Status == 401)
         {
-            content?.Dispose();
+            Refused(token);
             throw;
         }
+    }
 
-        using var request = new HttpRequestMessage(method, LocksmithHttp.BuildUri(_gateway, path, null));
-        request.Content = content;
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.AccessToken.Reveal());
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
-        var status = (int)response.StatusCode;
-        var body = await LocksmithHttp.ReadBodyAsync(response, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+    private sealed class GatewayHandler : HttpMessageHandler
+    {
+        private readonly LocksmithAgentClient _agent;
+        private readonly HttpMessageInvoker _inner;
+
+        public GatewayHandler(LocksmithAgentClient agent, HttpMessageInvoker inner)
         {
-            if (status == 401)
-            {
-                // The gateway no longer accepts this token (revoked or expired early): forget it so
-                // the next call exchanges again. This call still fails; nothing is retried.
-                Interlocked.CompareExchange(ref _token, null, token);
-            }
-
-            throw LocksmithException.FromResponse(Gateway, status, body, new[] { token.AccessToken.Reveal() });
+            _agent = agent;
+            _inner = inner;
         }
 
-        return body;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri is null || Uri.Compare(request.RequestUri, _agent._gateway, UriComponents.SchemeAndServer, UriFormat.UriEscaped, StringComparison.OrdinalIgnoreCase) != 0)
+            {
+                throw new InvalidOperationException("Refused to send the agent token to another origin than the gateway.");
+            }
+
+            var token = await _agent.GetTokenAsync(cancellationToken).ConfigureAwait(false);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.AccessToken.Reveal());
+            var response = await _inner.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            if ((int)response.StatusCode == 401)
+            {
+                _agent.Refused(token);
+            }
+
+            return response;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class TokenState
     {
-        public TokenState(SecretString accessToken, DateTimeOffset expiresAt)
+        public TokenState(SecretString accessToken, DateTimeOffset refreshAt)
         {
             AccessToken = accessToken;
-            ExpiresAt = expiresAt;
+            RefreshAt = refreshAt;
         }
 
         public SecretString AccessToken { get; }
 
-        public DateTimeOffset ExpiresAt { get; }
-
-        public override string ToString() => $"TokenState {{ AccessToken = {SecretString.Redacted}, ExpiresAt = {ExpiresAt:O} }}";
+        public DateTimeOffset RefreshAt { get; }
     }
 
     private sealed class RelayPayload

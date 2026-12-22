@@ -21,6 +21,14 @@ public sealed record Grant
     [JsonPropertyName("secret_name")]
     public string SecretName { get; init; } = string.Empty;
 
+    /// <summary>The name of the secret's project.</summary>
+    [JsonPropertyName("project")]
+    public string? Project { get; init; }
+
+    /// <summary>The name of the secret's environment; with <see cref="Project"/>, tells apart two keys with one name.</summary>
+    [JsonPropertyName("environment")]
+    public string? Environment { get; init; }
+
     /// <summary>How the grant may be used, for example <c>relay</c>.</summary>
     [JsonPropertyName("mode")]
     public string Mode { get; init; } = string.Empty;

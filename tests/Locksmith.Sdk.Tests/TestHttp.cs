@@ -6,4 +6,7 @@ namespace Locksmith.Sdk.Tests;
 internal static class TestHttp
 {
     public static readonly HttpClient Client = new(new SocketsHttpHandler { UseProxy = false });
+
+    /// <summary>What the SDK sends with. It follows redirects, so the SDK must turn that off.</summary>
+    public static SocketsHttpHandler Handler() => new() { UseProxy = false };
 }

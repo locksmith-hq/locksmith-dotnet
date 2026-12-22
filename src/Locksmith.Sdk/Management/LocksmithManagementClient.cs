@@ -22,11 +22,14 @@ public sealed class LocksmithManagementClientOptions
     public string? OrgId { get; init; }
 
     /// <summary>
-    /// The HTTP client to send with. Unset: the client makes and owns one. A supplied client must
-    /// not carry an <c>Authorization</c> default header.
+    /// The handler to send with, for a proxy, extra root certificates or tests. The client turns
+    /// redirects off on it and does not dispose it. Unset: the client makes and owns one.
     /// </summary>
     [JsonIgnore]
-    public HttpClient? HttpClient { get; init; }
+    public HttpMessageHandler? HttpMessageHandler { get; init; }
+
+    /// <summary>How long a call may take. Unset: 30 seconds.</summary>
+    public TimeSpan? Timeout { get; init; }
 
     /// <inheritdoc/>
     public override string ToString() => $"LocksmithManagementClientOptions {{ BaseUrl = {BaseUrl}, OrgId = {OrgId} }}";
@@ -45,11 +48,11 @@ public sealed partial class LocksmithManagementClient : IDisposable
     private readonly Uri _baseUrl;
     private readonly string? _orgId;
     private readonly HttpClient _http;
-    private readonly bool _ownsHttp;
+    private readonly TimeSpan _timeout;
 
     /// <summary>Signs in with a fixed person access token.</summary>
     public LocksmithManagementClient(string personToken, LocksmithManagementClientOptions options)
-        : this(FixedToken(personToken), options)
+        : this(LocksmithHttp.FixedToken(personToken, nameof(personToken)), options)
     {
     }
 
@@ -61,12 +64,11 @@ public sealed partial class LocksmithManagementClient : IDisposable
     {
         ArgumentNullException.ThrowIfNull(personTokenProvider);
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(options.BaseUrl);
         _personToken = personTokenProvider;
-        _baseUrl = options.BaseUrl;
+        _baseUrl = LocksmithHttp.BaseUrl(options.BaseUrl, nameof(options.BaseUrl));
         _orgId = string.IsNullOrEmpty(options.OrgId) ? null : options.OrgId;
-        _ownsHttp = options.HttpClient is null;
-        _http = options.HttpClient ?? new HttpClient();
+        _timeout = LocksmithHttp.TimeoutOrDefault(options.Timeout);
+        _http = LocksmithHttp.CreateClient(options.HttpMessageHandler);
     }
 
     /// <summary>The control plane's base URL.</summary>
@@ -76,27 +78,10 @@ public sealed partial class LocksmithManagementClient : IDisposable
     public string? OrgId => _orgId;
 
     /// <inheritdoc/>
-    public void Dispose()
-    {
-        if (_ownsHttp)
-        {
-            _http.Dispose();
-        }
-    }
+    public void Dispose() => _http.Dispose();
 
     /// <inheritdoc/>
     public override string ToString() => $"LocksmithManagementClient {{ BaseUrl = {_baseUrl}, OrgId = {_orgId} }}";
-
-    private static Func<CancellationToken, ValueTask<string>> FixedToken(string personToken)
-    {
-        if (string.IsNullOrEmpty(personToken))
-        {
-            throw new ArgumentException("A person token is required.", nameof(personToken));
-        }
-
-        var secret = new SecretString(personToken);
-        return _ => new ValueTask<string>(secret.Reveal());
-    }
 
     private async Task<T> InvokeAsync<T>(
         HttpMethod method,
@@ -106,18 +91,11 @@ public sealed partial class LocksmithManagementClient : IDisposable
         bool authenticated,
         CancellationToken cancellationToken)
     {
-        using var response = await SendAsync(method, path, query, content, authenticated, cancellationToken).ConfigureAwait(false);
-        var status = (int)response.StatusCode;
-        var body = await LocksmithHttp.ReadBodyAsync(response, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw LocksmithException.FromResponse(Api, status, body);
-        }
-
-        return LocksmithHttp.ParseJson<T>(body, Api, status);
+        var body = await SendAsync("application/json", method, path, query, content, authenticated, cancellationToken).ConfigureAwait(false);
+        return LocksmithHttp.ParseJson<T>(body, Api, 200);
     }
 
-    private async Task InvokeWithoutResultAsync(
+    private Task InvokeWithoutResultAsync(
         HttpMethod method,
         string path,
         IReadOnlyList<KeyValuePair<string, string?>>? query,
@@ -125,15 +103,23 @@ public sealed partial class LocksmithManagementClient : IDisposable
         bool authenticated,
         CancellationToken cancellationToken)
     {
-        using var response = await SendAsync(method, path, query, content, authenticated, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-        {
-            var body = await LocksmithHttp.ReadBodyAsync(response, cancellationToken).ConfigureAwait(false);
-            throw LocksmithException.FromResponse(Api, (int)response.StatusCode, body);
-        }
+        return SendAsync("application/json", method, path, query, content, authenticated, cancellationToken);
     }
 
-    private async Task<HttpResponseMessage> SendAsync(
+    private Task<byte[]> InvokeForBytesAsync(
+        string accept,
+        HttpMethod method,
+        string path,
+        IReadOnlyList<KeyValuePair<string, string?>>? query,
+        HttpContent? content,
+        bool authenticated,
+        CancellationToken cancellationToken)
+    {
+        return SendAsync(accept, method, path, query, content, authenticated, cancellationToken);
+    }
+
+    private async Task<byte[]> SendAsync(
+        string accept,
         HttpMethod method,
         string path,
         IReadOnlyList<KeyValuePair<string, string?>>? query,
@@ -143,15 +129,11 @@ public sealed partial class LocksmithManagementClient : IDisposable
     {
         using var request = new HttpRequestMessage(method, LocksmithHttp.BuildUri(_baseUrl, path, query));
         request.Content = content;
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(accept));
+        string? token = null;
         if (authenticated)
         {
-            var token = await _personToken(cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrEmpty(token))
-            {
-                throw new InvalidOperationException("The person token provider returned no token.");
-            }
-
+            token = await LocksmithHttp.ReadTokenAsync(_personToken, "person token", cancellationToken).ConfigureAwait(false);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             if (_orgId is not null)
             {
@@ -159,12 +141,14 @@ public sealed partial class LocksmithManagementClient : IDisposable
             }
         }
 
-        return await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        return await LocksmithHttp.SendAsync(_http, request, Api, _timeout, token, cancellationToken).ConfigureAwait(false);
     }
 
     private static HttpContent JsonBody<T>(T body) => LocksmithHttp.JsonContent(body);
 
     private static HttpContent FormBody<T>(T body) => LocksmithHttp.FormContent(body);
+
+    private static string PathSegment(long value) => value.ToString(CultureInfo.InvariantCulture);
 
     private static string PathSegment(string value)
     {

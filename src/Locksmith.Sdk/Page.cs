@@ -25,7 +25,7 @@ public static class Paging
 {
     /// <summary>
     /// Yields every item of a paged list, fetching the next page with its cursor until a page has
-    /// no <c>next</c>.
+    /// no <c>next</c>. A server that repeats a cursor raises <see cref="LocksmithException"/>.
     /// </summary>
     /// <example>
     /// <code>
@@ -42,6 +42,7 @@ public static class Paging
     {
         ArgumentNullException.ThrowIfNull(fetchPage);
         string? cursor = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         while (true)
         {
             var page = await fetchPage(cursor, cancellationToken).ConfigureAwait(false);
@@ -50,10 +51,14 @@ public static class Paging
                 yield return item;
             }
 
-            // A server that repeats a cursor would loop forever; stop instead.
-            if (string.IsNullOrEmpty(page.Next) || page.Next == cursor)
+            if (string.IsNullOrEmpty(page.Next))
             {
                 yield break;
+            }
+
+            if (!seen.Add(page.Next))
+            {
+                throw new LocksmithException("Locksmith control plane returned a cursor it already gave", 200);
             }
 
             cursor = page.Next;
