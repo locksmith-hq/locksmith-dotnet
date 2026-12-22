@@ -1,20 +1,47 @@
 name: ci
 
-# Builds, lints and tests the SDK. Publishes nothing.
+# Tests on every supported version and system, lint, the built package used by a clean project, and known
+# vulnerabilities. `ci` is the one check to require. Runs every week too, so a new advisory or a new release of a
+# dependency shows up without a push. Publishes nothing.
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
+    name: test (.NET 8 and 10, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - run: dotnet test
+
+  lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -31,6 +58,57 @@ jobs:
       - name: The generated code matches the spec
         run: python3 tools/generate.py --check
       - run: dotnet format --verify-no-changes
-      - name: Test on .NET 8 and 10
-        run: dotnet test
-      - run: dotnet pack src/Locksmith.Sdk -c Release -o packages
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - run: dotnet pack src/Locksmith.Sdk -c Release -o "$RUNNER_TEMP/feed"
+      - name: A clean project can install and use it
+        run: |
+          version=$(basename "$RUNNER_TEMP"/feed/LocksmithHq.Sdk.*.nupkg .nupkg)
+          version=${version#LocksmithHq.Sdk.}
+          dotnet new console -o "$RUNNER_TEMP/app" --framework net8.0
+          cd "$RUNNER_TEMP/app"
+          dotnet new nugetconfig
+          dotnet nuget add source "$RUNNER_TEMP/feed" --name local --configfile nuget.config
+          dotnet add package LocksmithHq.Sdk --version "$version"
+          echo 'System.Console.WriteLine(typeof(Locksmith.Sdk.Agent.LocksmithAgentClient));' > Program.cs
+          dotnet run | grep -x Locksmith.Sdk.Agent.LocksmithAgentClient
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: No dependency has a known vulnerability
+        run: |
+          dotnet restore
+          dotnet list package --vulnerable --include-transitive --format json > "$RUNNER_TEMP/audit.json"
+          jq -e '[.. | .vulnerabilities? // empty | .[]] | length == 0' "$RUNNER_TEMP/audit.json" || { cat "$RUNNER_TEMP/audit.json"; exit 1; }
+
+  ci:
+    if: always()
+    needs: [test, lint, package, audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every job above passed
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: test "$FAILED" = false
