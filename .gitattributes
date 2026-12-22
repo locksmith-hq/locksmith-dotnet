@@ -1,0 +1,2 @@
+src/Locksmith.Sdk/Management/Generated/** linguist-generated=true
+spec/*.json linguist-generated=true

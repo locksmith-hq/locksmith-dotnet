@@ -5,23 +5,24 @@ The C# client for [Locksmith](https://github.com/locksmith-hq/locksmith), for .N
 - `Locksmith.Sdk.Management.LocksmithManagementClient`: the management API (`spec/control-plane.json`), generated
   from the spec. A person or an admin tool calls it with the person's access token.
 - `Locksmith.Sdk.Agent.LocksmithAgentClient`: what an agent calls. It exchanges an enrollment secret or a workload's
-  OIDC token for a short-lived agent token, keeps it fresh, lists grants, relays HTTP calls through the gateway and
-  gets AWS credentials. It never holds a stored secret.
+  OIDC token for a short-lived agent token, keeps it fresh, lists grants, relays HTTP calls through the gateway, gets
+  AWS credentials and uses KMS keys. It never holds a stored secret.
 
-Version 0.1.0-beta.1, Apache-2.0. Not published to NuGet yet.
+Version 0.1.0-beta.1, Apache-2.0. Not published to NuGet yet. The package id is `LocksmithHq.Sdk`; `Locksmith.Sdk` on NuGet is
+someone else's.
 
 ## Install (from source)
 
 ```sh
-git clone https://github.com/locksmith-hq/locksmith-sdks
-dotnet add <your project>.csproj reference locksmith-sdks/csharp/src/Locksmith.Sdk/Locksmith.Sdk.csproj
+git clone https://github.com/locksmith-hq/locksmith-dotnet
+dotnet add <your project>.csproj reference locksmith-dotnet/src/Locksmith.Sdk/Locksmith.Sdk.csproj
 ```
 
 Or build a package locally and add it from a local feed:
 
 ```sh
-dotnet pack csharp/src/Locksmith.Sdk/Locksmith.Sdk.csproj -c Release -o ./packages
-dotnet add <your project>.csproj package Locksmith.Sdk --version 0.1.0-beta.1 --source ./packages
+dotnet pack src/Locksmith.Sdk/Locksmith.Sdk.csproj -c Release -o ./packages
+dotnet add <your project>.csproj package LocksmithHq.Sdk --version 0.1.0-beta.1 --source ./packages
 ```
 
 ## Management client
@@ -77,8 +78,6 @@ var options = new LocksmithAgentClientOptions
 
 using var agent = LocksmithAgentClient.FromEnrollmentSecret(
     Environment.GetEnvironmentVariable("LOCKSMITH_ENROLLMENT_SECRET")!, options);
-// In CI or Kubernetes: LocksmithAgentClient.FromWorkloadIdentity("lsw_ci_deploy", oidcToken, options)
-// (or pass a Func that reads a fresh OIDC token for each exchange).
 
 var grants = await agent.ListGrantsAsync();
 var grant = grants.Grants[0];
@@ -101,26 +100,65 @@ Console.Write(aws.ToCredentialProcessJson()); // for an AWS credential_process h
 var upstreams = await agent.ListMcpUpstreamsAsync();
 ```
 
-The agent token is exchanged before a call when there is none, when it has expired or when it expires within 60
-seconds; concurrent callers share one exchange (a `SemaphoreSlim`). A gateway refusal raises `LocksmithException`
-with `Status`, `Error` (the slug, such as `no_grant`) and `RequestId`; a control-plane problem with `Status`, `Title`
-and `Detail`. Nothing is retried.
+Ways to sign in; options may be left out when the environment has `LOCKSMITH_GATEWAY_URL` and
+`LOCKSMITH_CONTROL_PLANE_URL`:
+
+| Method | Credential |
+|---|---|
+| `FromEnvironment()` | `LOCKSMITH_ENROLLMENT_SECRET` |
+| `FromEnrollmentSecret(secret, options)` | an enrollment secret |
+| `FromWorkloadIdentity("lsw_ci_deploy", oidcToken, options)` | an OIDC token (CI, Kubernetes), or a `Func` that reads a fresh one |
+| `FromToken(agentToken, options)` | an agent token from elsewhere, or a `Func`; needs no control plane |
+
+A token is exchanged before a call when there is none or it has less than 60 seconds left, and concurrent callers
+share one exchange. If the gateway answers 401, that call fails and the next one exchanges again.
+`AuthenticateAsync()` does the exchange up front, to check the credential at start.
+
+### KMS
+
+```csharp
+var context = Encoding.UTF8.GetBytes("order=42");      // optional; not secret; needed again to decrypt
+var encrypted = await agent.Kms.EncryptAsync("kms_orders", plaintext, context);
+var decrypted = await agent.Kms.DecryptAsync("kms_orders", encrypted.Ciphertext, context);
+
+var signature = await agent.Kms.SignAsync("kms_orders", message);
+bool valid = await agent.Kms.VerifyAsync("kms_orders", message, signature.Signature);
+```
+
+Also `ReEncryptAsync`, `GenerateDataKeyAsync`, `GenerateMacAsync` and `VerifyMacAsync`. Everything is `byte[]`; the
+SDK does the base64.
+
+### MCP
+
+`agent.McpUrl` is the gateway's MCP endpoint, and `agent.CreateGatewayHttpClient()` an `HttpClient` that adds a fresh
+agent token to each request. Give both to your MCP client. It refuses to send to any other origin.
+
+## Errors, timeouts and redirects
+
+A failure is a `LocksmithException`: from the gateway with `Status`, `Error` (the slug, such as `no_grant`), `Reason`
+and `RequestId`; from the control plane with `Status`, `Title` and `Detail`. When there was no answer `Status` is 0,
+`IsTimeout` says whether time ran out (`Timeout` in the options, 30 seconds by default) and `InnerException` has the
+cause. Your own cancellation stays an `OperationCanceledException`. Nothing is retried.
+
+Redirects are never followed, because that could send a credential to another address: a 3xx is an error. For a proxy
+or a private root certificate, pass your own handler as `HttpMessageHandler` in the options.
 
 ## Secrets
 
-The enrollment secret, OIDC token, agent token, person token and AWS secret key and session token never appear in
-an exception message or in the `ToString()` or JSON form of any SDK object. Secret values the SDK hands back are
+The enrollment secret, OIDC token, agent token, person token, AWS secret key and session token, and KMS plaintexts
+and data keys never appear in an exception message or in the `ToString()` or JSON form of any SDK object. Secret values the SDK hands back are
 `SecretString`s: `ToString()` and JSON give `[REDACTED]`, and `Reveal()` gives the value. Generated records that
 carry a credential (for example `AgentToken`, `AgentEnrollment`) leave it out of `ToString()`. The SDK does no
-logging. If you pass your own `HttpClient`, do not give it a default `Authorization` header.
+logging. A credential the server
+echoes in an error is taken out.
 
 ## Regenerate
 
 The generated code is in `src/Locksmith.Sdk/Management/Generated` and is committed. After a spec sync:
 
 ```sh
-python3 csharp/tools/generate.py           # rewrite the generated files
-python3 csharp/tools/generate.py --check   # what CI runs: fail if they are stale
+python3 tools/generate.py           # rewrite the generated files
+python3 tools/generate.py --check   # what CI runs: fail if they are stale
 ```
 
 The generator is a small Python script (standard library only), so it runs without .NET. It supports exactly the
@@ -128,14 +166,13 @@ OpenAPI constructs the spec uses and stops with an error on anything new, rather
 
 ## Test
 
-Needs the .NET 8 SDK and `python3` (the tests start `fixtures/mock_server.py` for each scenario):
+Needs the .NET 8 and 10 SDKs and `python3` (the tests start `fixtures/mock_server.py` for each scenario; set `PYTHON`
+to use another interpreter):
 
 ```sh
-cd csharp
-dotnet test Locksmith.Sdk.sln
+dotnet test
 ```
 
-The tests find the repository root by walking up from the test assembly; set `LOCKSMITH_SDKS_ROOT` to override it,
-and `PYTHON` to use another interpreter. Every file in `fixtures/scenarios` is run against the mock server and must
-end with `GET /__mock/verify` returning `ok`; a canary test runs them all again with the values from
-`fixtures/canary.json` as inputs and fails if any of them shows up in an error or a string or JSON form.
+Every file in `fixtures/scenarios` is run against the mock server with the values from `fixtures/canary.json` as
+inputs. It must end with `GET /__mock/verify` returning `ok`, and none of the values may show up in an error or a
+string or JSON form. `spec/` and `fixtures/` are copies shared by all Locksmith SDKs: do not edit them here.

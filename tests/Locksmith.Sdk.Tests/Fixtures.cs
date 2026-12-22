@@ -12,7 +12,7 @@ internal static class Fixtures
     private static readonly Lazy<string> RootPath = new(FindRoot);
     private static readonly Lazy<IReadOnlyDictionary<string, string>> CanaryValues = new(LoadCanary);
 
-    /// <summary>The repository root: LOCKSMITH_SDKS_ROOT, or the nearest parent holding fixtures/mock_server.py.</summary>
+    /// <summary>The repository root: the nearest parent holding fixtures/mock_server.py.</summary>
     public static string Root => RootPath.Value;
 
     public static string MockServer => Path.Combine(Root, "fixtures", "mock_server.py");
@@ -31,12 +31,6 @@ internal static class Fixtures
 
     private static string FindRoot()
     {
-        var fromEnv = Environment.GetEnvironmentVariable("LOCKSMITH_SDKS_ROOT");
-        if (!string.IsNullOrEmpty(fromEnv))
-        {
-            return Path.GetFullPath(fromEnv);
-        }
-
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null)
         {
@@ -48,7 +42,7 @@ internal static class Fixtures
             dir = dir.Parent;
         }
 
-        throw new InvalidOperationException("fixtures/mock_server.py not found above the test assembly; set LOCKSMITH_SDKS_ROOT.");
+        throw new InvalidOperationException("fixtures/mock_server.py not found above the test assembly.");
     }
 
     private static IReadOnlyDictionary<string, string> LoadCanary()

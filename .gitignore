@@ -1,3 +1,5 @@
-TestResults/
 *.nupkg
+TestResults/
+bin/
+obj/
 packages/
