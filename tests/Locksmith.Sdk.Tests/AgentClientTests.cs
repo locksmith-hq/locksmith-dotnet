@@ -274,14 +274,19 @@ public class AgentClientTests
     }
 
     [Fact]
-    public async Task KmsKeyIdsAreEscapedAndRequired()
+    public async Task IdsStayInTheirPathSegment()
     {
         var handler = new FakeHandler(request => Task.FromResult(IsExchange(request) ? Token("tok") : Json("{\"signature\":\"AQ==\"}")));
         using var client = Client(handler, new ManualClock(T0));
 
         await client.Kms.SignAsync("a/../b", new byte[] { 1 });
         Assert.Equal(1, handler.Calls("/v1/kms/keys/a%2F..%2Fb/sign"));
-        await Assert.ThrowsAsync<ArgumentException>(() => client.Kms.SignAsync(string.Empty, new byte[] { 1 }));
+        using var management = Management(handler);
+        foreach (var id in new[] { string.Empty, ".", ".." })
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() => client.Kms.SignAsync(id, new byte[] { 1 }));
+            await Assert.ThrowsAsync<ArgumentException>(() => management.DeleteAgentAsync(id));
+        }
     }
 
     [Fact]

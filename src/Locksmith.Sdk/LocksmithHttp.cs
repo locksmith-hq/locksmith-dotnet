@@ -77,6 +77,14 @@ internal static class LocksmithHttp
         return new FormUrlEncodedContent(fields);
     }
 
+    /// <summary>
+    /// One escaped path segment. An empty or dot segment is refused: <see cref="Uri"/> would resolve
+    /// it, and the call would reach another resource.
+    /// </summary>
+    internal static string PathSegment(string value) => value is null or "" or "." or ".."
+        ? throw new ArgumentException("An id must not be empty, \".\" or \"..\".", nameof(value))
+        : Uri.EscapeDataString(value);
+
     /// <summary>How long a call may take unless the options say otherwise.</summary>
     internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 

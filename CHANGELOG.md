@@ -24,6 +24,7 @@ First version in its own repository, moved from `locksmith-sdks` with its histor
 - `Paging.EnumerateAsync` raises an error when a server repeats a cursor; it used to stop early and look complete.
 - Relative and non-HTTP URLs are refused when the client is built.
 - The list of redacted fields follows the API instead of a copy kept by hand.
+- An id of `..` is refused. It used to be dropped from the URL, so the call reached another resource.
 
 ### Changed
 

@@ -150,15 +150,7 @@ public sealed partial class LocksmithManagementClient : IDisposable
 
     private static string PathSegment(long value) => value.ToString(CultureInfo.InvariantCulture);
 
-    private static string PathSegment(string value)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            throw new ArgumentException("A path parameter must not be empty.", nameof(value));
-        }
-
-        return Uri.EscapeDataString(value);
-    }
+    private static string PathSegment(string value) => LocksmithHttp.PathSegment(value);
 
     private static string? QueryValue(string? value) => value;
 

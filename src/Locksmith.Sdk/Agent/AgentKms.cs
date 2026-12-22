@@ -96,12 +96,7 @@ public sealed class AgentKms
 
     private async Task<Outputs> PostAsync(string keyId, string operation, Inputs inputs, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrEmpty(keyId))
-        {
-            throw new ArgumentException("A KMS key id is required.", nameof(keyId));
-        }
-
-        var body = await _post($"/v1/kms/keys/{Uri.EscapeDataString(keyId)}/{operation}", LocksmithHttp.JsonContent(inputs), cancellationToken).ConfigureAwait(false);
+        var body = await _post($"/v1/kms/keys/{LocksmithHttp.PathSegment(keyId)}/{operation}", LocksmithHttp.JsonContent(inputs), cancellationToken).ConfigureAwait(false);
         return LocksmithHttp.ParseJson<Outputs>(body, "gateway", 200);
     }
 
