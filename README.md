@@ -171,6 +171,7 @@ to use another interpreter):
 
 ```sh
 dotnet test
+dotnet test -f net10.0 -p:CollectCoverage=true   # fails under 85% of the code outside Generated/
 ```
 
 Every file in `fixtures/scenarios` is run against the mock server with the values from `fixtures/canary.json` as

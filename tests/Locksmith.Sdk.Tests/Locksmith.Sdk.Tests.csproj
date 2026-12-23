@@ -6,7 +6,20 @@
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
 
+  <!-- `dotnet test -p:CollectCoverage=true` (CI) fails under this share of the lines we write. Never lower it to make a
+       change pass: write the test. -->
+  <PropertyGroup>
+    <Include>[Locksmith.Sdk]*</Include>
+    <ExcludeByFile>**/Generated/*.cs</ExcludeByFile>
+    <Threshold>85</Threshold>
+    <ThresholdType>line</ThresholdType>
+    <CoverletOutput>$(MSBuildProjectDirectory)/TestResults/</CoverletOutput>
+  </PropertyGroup>
+
   <ItemGroup>
+    <PackageReference Include="coverlet.msbuild" Version="10.1.1">
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
