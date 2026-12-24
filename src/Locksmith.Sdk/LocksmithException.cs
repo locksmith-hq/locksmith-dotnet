@@ -46,7 +46,7 @@ public sealed class LocksmithException : Exception
     /// <summary>The problem's title (control plane).</summary>
     public string? Title { get; }
 
-    /// <summary>The problem's detail (control plane), or an OAuth error description.</summary>
+    /// <summary>The problem's detail (control plane), the gateway's explanation of a refusal, or an OAuth error description.</summary>
     public string? Detail { get; }
 
     /// <summary>The error slug, such as <c>no_grant</c> or <c>unauthenticated</c> (gateway).</summary>
@@ -73,7 +73,7 @@ public sealed class LocksmithException : Exception
             {
                 var root = doc.RootElement;
                 title = Field(root, "title", held);
-                detail = Field(root, "detail", held) ?? Field(root, "error_description", held);
+                detail = Field(root, "detail", held) ?? Field(root, "error_description", held) ?? Field(root, "message", held);
                 error = Field(root, "error", held);
                 requestId = Field(root, "request_id", held);
                 reason = Field(root, "reason", held);
