@@ -135,8 +135,9 @@ agent token to each request. Give both to your MCP client. It refuses to send to
 
 ## Errors, timeouts and redirects
 
-A failure is a `LocksmithException`: from the gateway with `Status`, `Error` (the slug, such as `no_grant`), `Reason`
-and `RequestId`; from the control plane with `Status`, `Title` and `Detail`. When there was no answer `Status` is 0,
+A failure is a `LocksmithException`: from the gateway with `Status`, `Error` (the slug, such as `no_grant`), `Reason`,
+`RequestId` and, when the gateway explains it, `Detail`; from the control plane with `Status`, `Title` and `Detail`.
+When there was no answer `Status` is 0,
 `IsTimeout` says whether time ran out (`Timeout` in the options, 30 seconds by default) and `InnerException` has the
 cause. Your own cancellation stays an `OperationCanceledException`. Nothing is retried.
 

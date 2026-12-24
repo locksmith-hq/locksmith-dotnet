@@ -90,6 +90,23 @@ public class AgentClientTests
         Assert.Equal(2, handler.Calls("/v1/agent-tokens"));
     }
 
+    [Theory]
+    [InlineData("this secret can only be used on https://api.example.com", "this secret can only be used on https://api.example.com")]
+    [InlineData("bad token tok-canary", "bad token " + SecretString.Redacted)]
+    public async Task GatewayRefusalSaysWhyWithoutTheToken(string message, string expected)
+    {
+        var handler = new FakeHandler(request => Task.FromResult(request.RequestUri!.AbsolutePath == "/v1/agent-tokens"
+            ? Token("tok-canary")
+            : Json("{\"error\":\"no_grant\",\"message\":\"" + message + "\",\"request_id\":\"r1\"}", HttpStatusCode.Forbidden)));
+        using var client = Client(handler, new ManualClock(T0));
+
+        var error = await Assert.ThrowsAsync<LocksmithException>(() => client.ListGrantsAsync());
+
+        Assert.Equal("no_grant", error.Error);
+        Assert.Equal(expected, error.Detail);
+        Assert.EndsWith("(no_grant): " + expected + " [request r1]", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task RelaySendsTextAsBodyAndOtherBytesAsBase64()
     {

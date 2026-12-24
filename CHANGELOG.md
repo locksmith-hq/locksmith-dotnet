@@ -11,6 +11,7 @@ First version in its own repository, moved from `locksmith-sdks` with its histor
 - `FromToken`, for a token minted elsewhere, `FromEnvironment`, and environment fallbacks for the URLs.
 - `McpUrl` and `CreateGatewayHttpClient()` for MCP clients: the token goes to the gateway's origin only.
 - `Grant.Project`, `Grant.Environment`, `LocksmithException.IsTimeout`, and a `Timeout` option (30 seconds by default).
+- `LocksmithException.Detail` and the error's text say why the gateway refused a call, when it explains it.
 
 ### Fixed
 
