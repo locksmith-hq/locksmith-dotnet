@@ -367,6 +367,34 @@ public class AgentClientTests
     }
 
     [Fact]
+    public async Task TheManagementClientReadsTheApiKeyFromTheEnvironment()
+    {
+        const string Name = "LOCKSMITH_API_KEY";
+        var before = System.Environment.GetEnvironmentVariable(Name);
+        string? sent = null;
+        using var handler = new FakeHandler(request =>
+        {
+            sent = request.Headers.Authorization?.ToString();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"items\":[]}", Encoding.UTF8, "application/json") });
+        });
+        var options = new LocksmithManagementClientOptions { BaseUrl = Url, HttpMessageHandler = handler };
+        try
+        {
+            System.Environment.SetEnvironmentVariable(Name, "lsuk_from-env");
+            using var client = LocksmithManagementClient.FromEnvironment(options);
+            await client.ListAgentsAsync();
+            Assert.Equal("Bearer lsuk_from-env", sent);
+            Assert.DoesNotContain("lsuk_", client.ToString(), StringComparison.Ordinal);
+            System.Environment.SetEnvironmentVariable(Name, null);
+            Assert.Throws<InvalidOperationException>(() => LocksmithManagementClient.FromEnvironment(options));
+        }
+        finally
+        {
+            System.Environment.SetEnvironmentVariable(Name, before);
+        }
+    }
+
+    [Fact]
     public void SecretStringIsRedactedInEveryForm()
     {
         var secret = new SecretString("CANARY-person-token-2d8c");

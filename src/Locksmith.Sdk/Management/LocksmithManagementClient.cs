@@ -36,8 +36,8 @@ public sealed class LocksmithManagementClientOptions
 }
 
 /// <summary>
-/// The management API (<c>spec/control-plane.json</c>), signed in with a person's access token from
-/// the install's OIDC issuer. The operations are generated; this half holds the transport.
+/// The management API (<c>spec/control-plane.json</c>), signed in with an API key, or a
+/// person's access token from the install's OIDC issuer. The operations are generated; this half holds the transport.
 /// Failed calls raise <see cref="LocksmithException"/> with the problem's status, title and detail.
 /// </summary>
 public sealed partial class LocksmithManagementClient : IDisposable
@@ -50,7 +50,7 @@ public sealed partial class LocksmithManagementClient : IDisposable
     private readonly HttpClient _http;
     private readonly TimeSpan _timeout;
 
-    /// <summary>Signs in with a fixed person access token.</summary>
+    /// <summary>Signs in with a fixed API key or person access token.</summary>
     public LocksmithManagementClient(string personToken, LocksmithManagementClientOptions options)
         : this(LocksmithHttp.FixedToken(personToken, nameof(personToken)), options)
     {
@@ -69,6 +69,15 @@ public sealed partial class LocksmithManagementClient : IDisposable
         _orgId = string.IsNullOrEmpty(options.OrgId) ? null : options.OrgId;
         _timeout = LocksmithHttp.TimeoutOrDefault(options.Timeout);
         _http = LocksmithHttp.CreateClient(options.HttpMessageHandler);
+    }
+
+    /// <summary>Signs in with the API key in the environment variable <c>LOCKSMITH_API_KEY</c>.</summary>
+    public static LocksmithManagementClient FromEnvironment(LocksmithManagementClientOptions options)
+    {
+        var key = System.Environment.GetEnvironmentVariable("LOCKSMITH_API_KEY");
+        return string.IsNullOrEmpty(key)
+            ? throw new InvalidOperationException("LOCKSMITH_API_KEY is not set.")
+            : new LocksmithManagementClient(key, options);
     }
 
     /// <summary>The control plane's base URL.</summary>

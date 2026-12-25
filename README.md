@@ -3,7 +3,7 @@
 The C# client for [Locksmith](https://github.com/locksmith-hq/locksmith), for .NET 8 and later:
 
 - `Locksmith.Sdk.Management.LocksmithManagementClient`: the management API (`spec/control-plane.json`), generated
-  from the spec. A person or an admin tool calls it with the person's access token.
+  from the spec. A person or an admin tool calls it with an API key or the person's access token.
 - `Locksmith.Sdk.Agent.LocksmithAgentClient`: what an agent calls. It exchanges an enrollment secret or a workload's
   OIDC token for a short-lived agent token, keeps it fresh, lists grants, relays HTTP calls through the gateway, gets
   AWS credentials and uses KMS keys. It never holds a stored secret.
@@ -32,12 +32,13 @@ using Locksmith.Sdk;
 using Locksmith.Sdk.Management;
 
 using var client = new LocksmithManagementClient(
-    personToken,                              // or a Func<CancellationToken, ValueTask<string>> that returns a fresh one
+    apiKey,                                   // or a person's token, or a Func<CancellationToken, ValueTask<string>>
     new LocksmithManagementClientOptions
     {
         BaseUrl = new Uri("https://locksmith.example.com"),
-        OrgId = "org_team",                   // optional: sent as X-Locksmith-Org
+        OrgId = "org_team",                   // optional: sent as X-Locksmith-Org; an API key needs none
     });
+// LocksmithManagementClient.FromEnvironment(options) takes the API key from LOCKSMITH_API_KEY.
 
 var agent = await client.GetAgentAsync("agt_a");
 
